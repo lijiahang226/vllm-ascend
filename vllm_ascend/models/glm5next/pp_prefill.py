@@ -23,7 +23,10 @@ def supports_glm_pipeline(config) -> bool:
         getattr(parallel, "pipeline_parallel_size", 1) > 1
         and model.enforce_eager
         and getattr(model.hf_text_config, "mhc", False)
-        and "Glm5NextForConditionalGeneration" in (model.hf_config.architectures or ())
+        and any(
+            name in ("Glm5NextForConditionalGeneration", "Glm5NextForCausalLM")
+            for name in model.hf_config.architectures or ()
+        )
         and parallel.tensor_parallel_size == parallel.data_parallel_size == 1
         and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
         and not parallel.use_sequence_parallel_moe

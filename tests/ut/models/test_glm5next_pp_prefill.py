@@ -88,6 +88,8 @@ def test_transport_and_placement_are_independent(monkeypatch):
     )
     monkeypatch.setattr(pp, "get_pp_indices", lambda layers, rank, size: pp.PROFILED_BOUNDARIES[rank : rank + 2])
     assert pp.supports_glm_pipeline(config) and pp.has_profiled_boundaries(config)
+    config.model_config.hf_config.architectures = ["Glm5NextForCausalLM"]
+    assert pp.supports_glm_pipeline(config) and pp.has_profiled_boundaries(config)
     config.cache_config.enable_prefix_caching = True
     assert pp.supports_glm_pipeline(config) and not pp.has_profiled_boundaries(config)
     config.cache_config.enable_prefix_caching = False
