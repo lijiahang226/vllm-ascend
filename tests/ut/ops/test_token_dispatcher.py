@@ -686,6 +686,48 @@ def test_allgather_token_dispatch_mxfp4_keeps_prequantized_scale():
 
 
 @pytest.mark.parametrize(
+    ("tokens", "hidden", "experts", "top_k", "hardware", "scale_alg", "fused"),
+    [
+        (4096, 4096, 288, 8, AscendDeviceType.A5, 0, True),
+        (8192, 4096, 288, 8, AscendDeviceType.A5, 0, True),
+        (16384, 4096, 288, 8, AscendDeviceType.A5, 0, True),
+        (4095, 3072, 160, 6, AscendDeviceType.A5, 0, True),
+        (1024, 2048, 128, 4, AscendDeviceType.A5, 0, True),
+        (1024, 2080, 128, 4, AscendDeviceType.A5, 0, False),
+        (32, 2048, 128, 4, AscendDeviceType.A5, 0, False),
+        (4096, 4096, 288, 8, AscendDeviceType.A5, 2, False),
+        (4096, 4096, 288, 8, AscendDeviceType.A3, 0, False),
+    ],
+)
+def test_allgather_mxfp4_routing_fusion(tokens, hidden, experts, top_k, hardware, scale_alg, fused):
+    dispatcher = TokenDispatcherWithAllGather(top_k=top_k, num_local_experts=experts)
+    states = torch.empty(tokens, hidden, dtype=torch.bfloat16, device="meta")
+    dispatch_input = build_token_dispatch_input_fixture(
+        hidden_states=states,
+        topk_weights=torch.empty(tokens, top_k, device="meta"),
+        topk_ids=torch.empty(tokens, top_k, dtype=torch.int32, device="meta"),
+        quant_type=QuantType.W4A4MXFP,
+        act_quant_type=MXFP4_TEST_DTYPE,
+    )
+    scales = torch.empty(0)
+    module = "vllm_ascend.ops.fused_moe.token_dispatcher"
+    with (
+        patch(f"{module}.get_current_hardware_profile", return_value=get_hardware_profile(hardware)),
+        patch(f"{module}.torch_npu.float4_e2m1fn_x2", MXFP4_TEST_DTYPE, create=True),
+        patch(f"{module}.get_dynamic_mx_quant_scale_alg", return_value=scale_alg),
+        patch(
+            f"{module}.DeviceOperator.npu_moe_init_routing",
+            return_value=(states, torch.empty(0), torch.empty(experts, dtype=torch.int32), scales),
+        ) as route,
+    ):
+        output = dispatcher.token_dispatch(dispatch_input)
+    assert route.call_args.kwargs["quant_mode"] == (9 if fused else -1)
+    assert route.call_args.kwargs["act_quant_type"] is None
+    assert route.call_args.kwargs["active_expert_range"] == [0, experts]
+    assert output.dynamic_scale is (scales if fused else None)
+
+
+@pytest.mark.parametrize(
     ("no_lora", "expected_quant_mode", "expect_dynamic_scale"),
     [(False, -1, False), (True, 1, True)],
 )

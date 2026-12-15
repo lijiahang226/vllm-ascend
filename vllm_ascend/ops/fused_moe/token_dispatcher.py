@@ -56,6 +56,8 @@ from vllm_ascend.utils import requires_lmhead_dp_sync, should_skip_allreduce_acr
 
 EXPERT_TOKEN_NUMS_TYPE_CUMSUM = 0
 EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
+_MXFP4_SCALE_PAIR_WIDTH = 64
+_MIN_FUSED_MXFP4_ELEMENTS = 4 * 1024 * 1024
 
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
@@ -382,8 +384,8 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         quant_type = token_dispatch_input.quant.quant_type
         dynamic_scale = token_dispatch_input.routing.pertoken_scale
         unquantized_mxfp4_dispatch = quant_type == QuantType.W4A4MXFP and dynamic_scale is None
-        # Without prepare-stage scales, MXFP4 stays unquantized in dispatch and
-        # is quantized again inside the MLP path.
+        # Without prepare-stage scales, defer MXFP4 quantization to the MLP
+        # unless routing can produce the same packed values and scale pairs.
         with_quant = token_dispatch_input.quant.dispatch_with_quant and quant_type != QuantType.W8A8FP
         with_quant = with_quant and not unquantized_mxfp4_dispatch
         if has_lora(self.lora_context) and token_dispatch_input.quant.is_quant:
@@ -442,21 +444,22 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local
             global_num_experts = self.num_experts_local
-        fused = (
+        if (
             unquantized_mxfp4_dispatch
             and not has_lora(self.lora_context)
-            and hidden_states.shape == (16384, 4096)
+            and hidden_states.ndim == 2
             and hidden_states.dtype == torch.bfloat16
-            and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
-            and self.top_k == 8
+            and hidden_states.is_contiguous()
+            and hidden_states.shape[1] % _MXFP4_SCALE_PAIR_WIDTH == 0
+            and hidden_states.numel() * self.top_k >= _MIN_FUSED_MXFP4_ELEMENTS
             and first_expert_idx == 0
-            and last_expert_idx == global_num_experts == 288
+            and last_expert_idx == global_num_experts
             and not apply_router_weight_on_input
-            and get_dynamic_mx_quant_scale_alg(dst_type=torch_npu.float4_e2m1fn_x2) == 0
-        )
-        if fused:
+            and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+            and get_dynamic_mx_quant_scale_alg(dst_type=torch_npu.float4_e2m1fn_x2)
+            == DynamicMXQuantScaleAlg.MAX_EXPONENT
+        ):
             quant_mode = 9
-            act_quant_type = None
             with_quant = True
         sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
             hidden_states,
