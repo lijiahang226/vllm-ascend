@@ -81,6 +81,15 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.models.glm5next.pp_prefill import (
+    DEFAULT_PLACEMENT,
+    REPLICATED_LEFT,
+    REPLICATED_RIGHT,
+    SPLIT_FFN_LAYERS,
+    current_placement,
+    has_profiled_boundaries,
+    supports_glm_pipeline,
+)
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -294,6 +303,9 @@ class Glm5NextMoE(nn.Module):
 
 
 class Glm5NextDecoderLayer(nn.Module):
+    attn_only = False
+    ffn_only = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -322,7 +334,12 @@ class Glm5NextDecoderLayer(nn.Module):
         self.layer_kind = "kda" if is_kda_layer else "mla"
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
 
-        if is_kda_layer:
+        self.ffn_only = bool(kwargs.get("ffn_only"))
+        self.attn_only = bool(kwargs.get("attn_only"))
+        if self.ffn_only:
+            assert not self.is_sequence_parallel and self.mhc and layer_idx in SPLIT_FFN_LAYERS
+            self.self_attn = PPMissingLayer()
+        elif is_kda_layer:
             self.self_attn = Glm5NextLinearAttention(
                 config=config,
                 vllm_config=vllm_config,
@@ -360,7 +377,9 @@ class Glm5NextDecoderLayer(nn.Module):
             if layer_idx < len(mlp_layer_types)
             else (mlp_layer_types[-1] if mlp_layer_types else "sparse")
         )
-        if self.is_moe and self.num_experts is not None and mlp_type == "sparse":
+        if self.attn_only:
+            self.mlp = PPMissingLayer()
+        elif self.is_moe and self.num_experts is not None and mlp_type == "sparse":
             self.mlp = Glm5NextMoE(
                 config=config,
                 parallel_config=parallel_config,
@@ -504,6 +523,9 @@ class Glm5NextDecoderLayer(nn.Module):
         if self.is_sequence_parallel:
             x = sp_reduce_scatter(pad_sequence_parallel_tokens(x))
 
+        if self.attn_only:
+            return x, residual, post, comb
+
         # Apply post-attention mixing, pre-FFN mixing, then input RMSNorm.
         residual, post, comb, x = self.hc_post_pre(
             x,
@@ -532,6 +554,18 @@ class Glm5NextDecoderLayer(nn.Module):
             return x, None, None, None
 
         return x, residual, post, comb
+
+    def first_ffn(self, hidden_states):
+        assert (self.ffn_only or self.layer_idx in (*REPLICATED_LEFT, REPLICATED_RIGHT)) and self._mlp_is_moe
+        post, comb, x = self.hc_pre(
+            hidden_states,
+            self.hc_ffn_fn,
+            self.hc_ffn_scale,
+            self.hc_ffn_base,
+            norm_weight=self.post_attention_layernorm.weight.data,
+            norm_eps=self.post_attention_layernorm.variance_epsilon,
+        )
+        return self.mlp(x, already_sequence_parallel=False), hidden_states, post, comb
 
     def hc_pre(
         self,
@@ -597,6 +631,9 @@ class Glm5NextDecoderLayer(nn.Module):
 @support_torch_compile
 class Glm5NextModel(nn.Module, EagleModelMixin):
     supports_aux_hidden_states_over_pp = True
+    complete_mhc_on_sender = False
+    split_boundaries = False
+    first_ffn_idx: int | None = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -604,6 +641,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         config = vllm_config.model_config.hf_text_config
         _validate_supported_config(config)
         self.config = config
+        self.complete_mhc_on_sender = supports_glm_pipeline(vllm_config)
+        self.split_boundaries = self.complete_mhc_on_sender and has_profiled_boundaries(vllm_config)
 
         self.vocab_size = config.vocab_size
         self.device = current_platform.device_type
@@ -649,6 +688,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 config=config,
                 layer_idx=layer_idx,
                 prefix=prefix,
+                attn_only=self.split_boundaries and layer_idx in SPLIT_FFN_LAYERS,
                 topk_indices_buffer=topk_indices_buffer,
             )
 
@@ -657,8 +697,28 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             get_layer,
             prefix=f"{prefix}.layers",
         )
-        # The active slice is fixed after construction; cache it so forward
-        # doesn't rebuild the slice (a fresh list) every step.
+        self.first_ffn_idx = (
+            self.start_layer - 1 if self.split_boundaries and self.start_layer - 1 in SPLIT_FFN_LAYERS else None
+        )
+        if self.first_ffn_idx is not None:
+            i = self.first_ffn_idx
+            self.layers[i] = Glm5NextDecoderLayer(
+                vllm_config=vllm_config,
+                config=config,
+                layer_idx=i,
+                prefix=f"{prefix}.layers.{i}",
+                ffn_only=(i != REPLICATED_RIGHT),
+                topk_indices_buffer=topk_indices_buffer,
+            )
+        if self.split_boundaries and self.end_layer in REPLICATED_LEFT:
+            self.layers[self.end_layer] = Glm5NextDecoderLayer(
+                vllm_config=vllm_config,
+                config=config,
+                layer_idx=self.end_layer,
+                prefix=f"{prefix}.layers.{self.end_layer}",
+                topk_indices_buffer=topk_indices_buffer,
+                attn_only=True,
+            )
         self._active_layers = self.layers[self.start_layer : self.end_layer]
 
         if get_pp_group().is_last_rank:
@@ -729,6 +789,15 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                     "residual": torch.zeros((batch_size, config.hidden_size), dtype=dtype, device=device),
                 }
             )
+        if self.complete_mhc_on_sender:
+            # Only the completed mHC streams cross the link on the eager path.
+            return IntermediateTensors(
+                {
+                    "hidden_states": torch.zeros(
+                        (batch_size, config.hc_mult, config.hidden_size), dtype=dtype, device=device
+                    )
+                }
+            )
         n = config.hc_mult
         return IntermediateTensors(
             {
@@ -759,11 +828,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
-            residual = intermediate_tensors["residual"]
-            # Continue the previous rank's deferred mHC state so this rank's
-            # first layer runs hc_post_pre, identical to the single-stage math.
-            post = intermediate_tensors["post"] if self.config.mhc else None
-            comb = intermediate_tensors["comb"] if self.config.mhc else None
+            residual = None if self.complete_mhc_on_sender else intermediate_tensors["residual"]
+            post = intermediate_tensors["post"] if self.config.mhc and not self.complete_mhc_on_sender else None
+            comb = intermediate_tensors["comb"] if self.config.mhc and not self.complete_mhc_on_sender else None
 
         full_num_tokens = positions.shape[0]
         if self.is_sequence_parallel:
@@ -778,21 +845,39 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
         # EagleModelMixin assigns a boundary snapshot to the preceding stage.
         # Complete the deferred mHC state before gathering token shards.
+        placement = current_placement.get() if self.split_boundaries else DEFAULT_PLACEMENT
+        if self.first_ffn_idx is not None:
+            assert not self.is_sequence_parallel and not self.aux_hidden_state_layers
+            if self.first_ffn_idx == REPLICATED_RIGHT and placement.sfa_on_next:
+                hidden_states, residual, post, comb = self.layers[39](positions, hidden_states, None, None, None)
+            else:
+                hidden_states, residual, post, comb = self.layers[self.first_ffn_idx].first_ffn(hidden_states)
         for layer_idx, layer in enumerate(self._active_layers, start=self.start_layer):
-            hidden_states, residual, post, comb = layer(positions, hidden_states, residual, post, comb)
+            if layer_idx == REPLICATED_RIGHT and placement.sfa_on_next:
+                continue
+            if placement.on_previous(layer_idx):
+                hidden_states, residual, post, comb = layer.first_ffn(hidden_states)
+            else:
+                hidden_states, residual, post, comb = layer(positions, hidden_states, residual, post, comb)
             if layer_idx + 1 in self.aux_hidden_state_layers:
                 aux_hidden_state = self._aux_hidden_state(hidden_states, residual, post, comb)
                 if self.is_sequence_parallel:
                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
                 aux_hidden_states.append(aux_hidden_state)
 
+        if placement.on_previous(self.end_layer):
+            hidden_states, residual, post, comb = self.layers[self.end_layer](
+                positions, hidden_states, residual, post, comb
+            )
         if not pp_group.is_last_rank:
-            # Ship the deferred mHC state produced by this rank's last layer so
-            # the next stage can continue exactly where this one stopped.
-            tensors = {"hidden_states": hidden_states, "residual": residual}
-            if self.config.mhc:
-                tensors["post"] = post
-                tensors["comb"] = comb
+            if self.complete_mhc_on_sender:
+                if self._active_layers:
+                    hidden_states = self._active_layers[-1].hc_post(hidden_states, residual, post, comb)
+                tensors = {"hidden_states": hidden_states}
+            else:
+                tensors = {"hidden_states": hidden_states, "residual": residual}
+                if self.config.mhc:
+                    tensors.update(post=post, comb=comb)
             tensors.update(self.pack_local_aux_hidden_states(aux_hidden_states))
             return IntermediateTensors(tensors)
 
@@ -872,6 +957,22 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 # the checkpoint. Skip them.
                 continue
 
+            if (
+                self.split_boundaries
+                and self.end_layer in REPLICATED_LEFT
+                and name.startswith(f"layers.{self.end_layer}.mlp.")
+            ):
+                continue
+            if self.first_ffn_idx not in (None, REPLICATED_RIGHT) and name.startswith(
+                f"layers.{self.first_ffn_idx}.self_attn."
+            ):
+                continue
+            if (
+                self.split_boundaries
+                and self.end_layer - 1 in SPLIT_FFN_LAYERS
+                and name.startswith(f"layers.{self.end_layer - 1}.mlp.")
+            ):
+                continue
             # Handle FP8 indexer WK: dequantize to BF16 for fusion with
             # weights_proj into wk_weights_proj.
             if _try_load_fp8_indexer_wk(

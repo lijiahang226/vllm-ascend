@@ -71,6 +71,11 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.tilelang.qsfa_nope import (
+    KEYPOOL_HISTORY,
+    initialize_qsfa,
+    uses_packed_keypool,
+)
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
 from vllm_ascend.quantization.methods import (
@@ -896,6 +901,8 @@ class AscendSFAImpl(MLAAttentionImpl):
     understand this class
     """
 
+    tilelang_qsfa: Callable[..., torch.Tensor | None] | None = None
+
     # SFA consumes top-k indices itself and has no native dense-MHA entrypoint.
     is_sparse: ClassVar[bool] = True
     supports_dense_mha_prefill: bool = False
@@ -1051,6 +1058,28 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(
                 self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config
             )
+            parallel = self.vllm_config.parallel_config
+            model = self.vllm_config.model_config
+            if (
+                model.enforce_eager
+                and parallel.data_parallel_size == 1
+                and not self.vllm_config.speculative_config
+                and not self.pcp_enabled
+                and not self.is_kimi_k31
+                and parallel.tensor_parallel_size == 1
+                and parallel.decode_context_parallel_size == 1
+                and self.c8_cache_dtype == torch.float8_e4m3fn
+                and self.qk_rope_head_dim == 0
+                and self.kv_lora_rank == 512
+                and self.num_heads == 64
+                and self.num_kv_heads == 1
+                and model.dtype == torch.bfloat16
+                and uses_packed_keypool(hf_text_config)
+                and get_current_hardware_profile().supports(HardwareCapability.TILELANG_PACKED_FP8_QSFA)
+            ):
+                self.tilelang_qsfa = initialize_qsfa(
+                    self.scale, decode=False, enable_jit_warmup=self.vllm_config.kernel_config.enable_jit_warmup
+                )
 
         if self.enable_sparse_sfa_turboquant:
             self.sfa_qsfa_packed_kv_head_dim = get_tq_fused_slot_bytes(self.kv_lora_rank, self.qk_rope_head_dim)
@@ -1823,6 +1852,14 @@ class AscendSFAImpl(MLAAttentionImpl):
         result = torch_npu.npu_kv_quant_sparse_flash_attention(query, kv, kv, topk_indices, **kwargs)
         return result if isinstance(result, tuple) else (result, None, None)
 
+    def _use_tilelang_qsfa(self, metadata: AscendSFAMetadata) -> bool:
+        return (
+            metadata.num_prefills > 0
+            and not metadata.uses_pcp_sharded_layout
+            and not metadata.num_decode_tokens
+            and metadata.num_actual_tokens * metadata.max_seq_len >= KEYPOOL_HISTORY
+        )
+
     def _execute_sparse_flash_attention_process(
         self,
         ql_nope,
@@ -1854,7 +1891,20 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.qk_rope_head_dim == 0:
             # Present packed NoPE cache with the logical page size used by its metadata.
             cache = kv_cache[0]
-            kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
+            cache = cache.view(-1, attn_metadata.block_size, *cache.shape[2:])
+            kv_cache = (cache, *kv_cache[1:])
+            if self.tilelang_qsfa is not None and self._use_tilelang_qsfa(attn_metadata):
+                output = self.tilelang_qsfa(
+                    ql_nope,
+                    cache,
+                    topk_indices,
+                    attn_metadata.block_table if block_table is None else block_table,
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                    self.scale,
+                )
+                if output is not None:
+                    return output
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,

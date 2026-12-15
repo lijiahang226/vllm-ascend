@@ -51,7 +51,14 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
-from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
+from vllm.distributed.parallel_state import (
+    Handle,
+    TensorMetadata,
+    _split_tensor_dict,
+    get_pp_group,
+    get_tp_group,
+    get_world_group,
+)
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -118,6 +125,12 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.models.glm5next.pp_prefill import (
+    PlacementPolicy,
+    current_placement,
+    has_profiled_boundaries,
+    supports_glm_pipeline,
+)
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -200,6 +213,7 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
 
 
 class NPUWorker(GPUWorker):
+    _overlap_pp = False
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
 
@@ -263,6 +277,10 @@ class NPUWorker(GPUWorker):
 
         # Ascend's worker still owns the HCCL pipeline sends and their handles.
         self._pp_send_work: list[Handle] = []
+        self._overlap_pp = supports_glm_pipeline(vllm_config)
+        self._placement_policy = (
+            PlacementPolicy() if self._overlap_pp and has_profiled_boundaries(vllm_config) else None
+        )
 
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
@@ -691,6 +709,8 @@ class NPUWorker(GPUWorker):
 
         # Initialize the distributed environment.
         self._init_worker_distributed_environment()
+        if self._overlap_pp:
+            self._init_overlapped_pp_transport(device)
         if self.parallel_config.enable_fault_tolerance:
             self.worker_sentinel = WorkerSentinel(worker=self, device=device)
         # Set random seed.
@@ -1005,6 +1025,64 @@ class NPUWorker(GPUWorker):
             self.torch_allocated / GiB_bytes,
         )
 
+    def _init_overlapped_pp_transport(self, device: torch.device) -> None:
+        pp = get_pp_group()
+        dist = torch.distributed
+        dist.barrier(group=pp.device_group)
+        self._overlapped_pp_receiver = torch.npu.Stream()
+        # Adjacent edges use separate communicators so a receive can overlap
+        # the previous send without ordering the two operations on one stream.
+        self._overlapped_pp_alternate = dist.new_group(ranks=list(pp.ranks), backend="hccl")
+        dist.barrier(group=self._overlapped_pp_alternate)
+        flag = torch.full((1024,), pp.rank_in_group, dtype=torch.int32, device=device)
+        buf = torch.empty_like(flag)
+        ops = []
+        if not pp.is_first_rank:
+            ops.append(dist.P2POp(dist.irecv, buf, pp.ranks[pp.rank_in_group - 1], group=pp.device_group))
+        if not pp.is_last_rank:
+            ops.append(dist.P2POp(dist.isend, flag, pp.ranks[pp.rank_in_group + 1], group=pp.device_group))
+        for work in dist.batch_isend_irecv(ops):
+            work.wait()
+        dist.barrier(group=pp.device_group)
+        torch.npu.synchronize()
+
+    def _wait_for_pp_send(self) -> None:
+        if self._pp_send_work:
+            for handle in self._pp_send_work:
+                handle.wait()
+            self._pp_send_work = []
+
+    def _overlapped_pp_send(self, data):
+        pp = get_pp_group()
+        peer = pp.rank_in_group + 1
+        metadata, tensors = _split_tensor_dict(data)
+        pp._reap_completed_isends()
+        handles = [pp.isend_object(metadata, dst=peer)]
+        group = self._overlapped_pp_alternate if pp.rank_in_group % 2 else pp.device_group
+        ops = [torch.distributed.P2POp(torch.distributed.isend, t, pp.ranks[peer], group=group) for t in tensors]
+        handles.extend(torch.distributed.batch_isend_irecv(ops))
+        pp._pending_isends.append((handles, tensors))
+        return handles
+
+    def _overlapped_pp_receive(self):
+        pp = get_pp_group()
+        peer = pp.rank_in_group - 1
+        consumer = torch.npu.current_stream()
+        group = self._overlapped_pp_alternate if peer % 2 else pp.device_group
+        data = {}
+        ops = []
+        with torch.npu.stream(self._overlapped_pp_receiver):
+            for name, value in pp.recv_object(src=peer):
+                if isinstance(value, TensorMetadata):
+                    tensor = torch.empty(value.size, dtype=value.dtype, device=value.device)
+                    ops.append(torch.distributed.P2POp(torch.distributed.irecv, tensor, pp.ranks[peer], group=group))
+                    tensor.record_stream(consumer)
+                    data[name] = tensor
+                else:
+                    data[name] = value
+            handles = torch.distributed.batch_isend_irecv(ops)
+        return data, handles, []
+
     @fault_barrier_wrapper
     def execute_model(
         self,
@@ -1015,10 +1093,8 @@ class NPUWorker(GPUWorker):
         if get_ascend_config().msmonitor_use_daemon:
             dp.step()
 
-        if self._pp_send_work:
-            for handle in self._pp_send_work:
-                handle.wait()
-            self._pp_send_work = []
+        if not self._overlap_pp:
+            self._wait_for_pp_send()
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
@@ -1027,9 +1103,12 @@ class NPUWorker(GPUWorker):
                 all_gather_group = None
             else:
                 all_gather_group = get_tp_group()
-            tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
-                all_gather_group=all_gather_group
-            )
+            if self._overlap_pp:
+                tensor_dict, comm_handles, comm_postprocess = self._overlapped_pp_receive()
+            else:
+                tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
+                    all_gather_group=all_gather_group
+                )
             assert tensor_dict is not None
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
@@ -1040,7 +1119,20 @@ class NPUWorker(GPUWorker):
         if (profiler := self.profiler) is not None:  # type: ignore[has-type]
             profiler.step()
 
-        output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        if not self._overlap_pp:
+            output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        else:
+            token = (
+                current_placement.set(self._placement_policy.schedule(scheduler_output))
+                if self._placement_policy is not None
+                else None
+            )
+            try:
+                output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+            finally:
+                if token is not None:
+                    current_placement.reset(token)
+                self._wait_for_pp_send()
         if self.model_runner.is_pooling_model and output is None:
             output = self.model_runner.pool()  # type: ignore
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
@@ -1053,10 +1145,13 @@ class NPUWorker(GPUWorker):
             all_gather_group = None
         else:
             all_gather_group = get_tp_group()
-        self._pp_send_work = get_pp_group().isend_tensor_dict(
-            output.tensors,
-            all_gather_group=all_gather_group,
-        )
+        if self._overlap_pp:
+            self._pp_send_work = self._overlapped_pp_send(output.tensors)
+        else:
+            self._pp_send_work = get_pp_group().isend_tensor_dict(
+                output.tensors,
+                all_gather_group=all_gather_group,
+            )
 
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.

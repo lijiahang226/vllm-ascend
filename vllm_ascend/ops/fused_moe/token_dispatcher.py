@@ -442,6 +442,22 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local
             global_num_experts = self.num_experts_local
+        fused = (
+            unquantized_mxfp4_dispatch
+            and not has_lora(self.lora_context)
+            and hidden_states.shape == (16384, 4096)
+            and hidden_states.dtype == torch.bfloat16
+            and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+            and self.top_k == 8
+            and first_expert_idx == 0
+            and last_expert_idx == global_num_experts == 288
+            and not apply_router_weight_on_input
+            and get_dynamic_mx_quant_scale_alg(dst_type=torch_npu.float4_e2m1fn_x2) == 0
+        )
+        if fused:
+            quant_mode = 9
+            act_quant_type = None
+            with_quant = True
         sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
             hidden_states,
             topk_ids,
