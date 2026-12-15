@@ -127,8 +127,8 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import g
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.models.glm5next.pp_prefill import (
     PlacementPolicy,
+    can_replicate_attention,
     current_placement,
-    has_profiled_boundaries,
     supports_glm_pipeline,
 )
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
@@ -279,7 +279,7 @@ class NPUWorker(GPUWorker):
         self._pp_send_work: list[Handle] = []
         self._overlap_pp = supports_glm_pipeline(vllm_config)
         self._placement_policy = (
-            PlacementPolicy() if self._overlap_pp and has_profiled_boundaries(vllm_config) else None
+            PlacementPolicy() if self._overlap_pp and can_replicate_attention(vllm_config) else None
         )
 
         if self.cache_config.cache_dtype == "auto":

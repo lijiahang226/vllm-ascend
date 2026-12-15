@@ -4,7 +4,13 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
+from torch import nn
+from vllm.config.compilation import CompilationMode
+from vllm.model_executor.models import utils as model_utils
+from vllm.model_executor.models.utils import PPMissingLayer
 
+from vllm_ascend.models.glm5next import model as glm
 from vllm_ascend.models.glm5next import pp_prefill as pp
 
 
@@ -58,7 +64,8 @@ def test_never_switch_an_active_request_to_an_uninitialized_cache():
         policy.schedule(_step("a", new=False, tokens=1))
 
 
-def test_transport_and_placement_are_independent(monkeypatch):
+@pytest.fixture
+def pipeline_config(monkeypatch):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=8,
@@ -85,9 +92,16 @@ def test_transport_and_placement_are_independent(monkeypatch):
         cache_config=SimpleNamespace(enable_prefix_caching=False),
         speculative_config=None,
         kv_transfer_config=None,
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
     )
     monkeypatch.setattr(pp, "get_pp_indices", lambda layers, rank, size: pp.PROFILED_BOUNDARIES[rank : rank + 2])
+    return config
+
+
+def test_transport_and_placement_are_independent(monkeypatch, pipeline_config):
+    config = pipeline_config
     assert pp.supports_glm_pipeline(config) and pp.has_profiled_boundaries(config)
+    assert pp.can_replicate_attention(config)
     config.model_config.hf_config.architectures = ["Glm5NextForCausalLM"]
     assert pp.supports_glm_pipeline(config) and pp.has_profiled_boundaries(config)
     config.cache_config.enable_prefix_caching = True
@@ -99,3 +113,61 @@ def test_transport_and_placement_are_independent(monkeypatch):
     assert pp.supports_glm_pipeline(config) and not pp.has_profiled_boundaries(config)
     config.parallel_config.tensor_parallel_size = 2
     assert not pp.supports_glm_pipeline(config)
+
+
+@pytest.mark.parametrize("minimum", [4096, 8192, 16384])
+def test_dynamic_budget_keeps_ffn_splits_but_has_one_attention_owner(monkeypatch, pipeline_config, minimum):
+    config = pipeline_config
+    config.scheduler_config.pp_microbatch_min_tokens = minimum
+    text = config.model_config.hf_text_config
+    text.vocab_size = 4
+    text.index_topk = None
+    text.num_attention_heads = 1
+    text.rms_norm_eps = 1e-5
+    text.n_routed_experts = None
+    text.num_nextn_predict_layers = 0
+    text.layer_types = None
+    group = SimpleNamespace(world_size=8)
+    monkeypatch.setattr(glm, "get_pp_group", lambda: group)
+    monkeypatch.setattr(glm, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(glm, "RMSNorm", lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(glm, "VocabParallelEmbedding", lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(glm, "spec_decode_needs_target_embed", lambda *args: False)
+
+    class Layer(nn.Module):
+        def __init__(self, *, ffn_only=False, attn_only=False, **kwargs):
+            super().__init__()
+            self.ffn_only = ffn_only
+            self.self_attn = PPMissingLayer() if ffn_only else nn.Linear(1, 1, bias=False)
+            self.mlp = PPMissingLayer() if attn_only else nn.Linear(1, 1, bias=False)
+
+    def make_layers(count, factory, prefix):
+        begin, end = pp.PROFILED_BOUNDARIES[group.rank : group.rank + 2]
+        layers = nn.ModuleList(factory(f"{prefix}.{i}") if begin <= i < end else PPMissingLayer() for i in range(count))
+        return begin, end, layers
+
+    monkeypatch.setattr(glm, "Glm5NextDecoderLayer", Layer)
+    monkeypatch.setattr(glm, "make_layers", make_layers)
+    weights = [(f"layers.{i}.{key}.weight", torch.ones(1, 1)) for i in range(45) for key in ("self_attn", "mlp")]
+    owners = {name: [] for name, _ in weights}
+    for rank in range(group.world_size):
+        # Real workers have separate process-local caches indexed by model id.
+        monkeypatch.setattr(model_utils, "_model_to_pp_missing_layer_names", {})
+        group.rank = rank
+        group.is_first_rank = rank == 0
+        group.is_last_rank = rank == group.world_size - 1
+        model = glm.Glm5NextModel(vllm_config=config)
+        assert model.replicate_attention == (minimum == pp.PROFILED_CHUNK_SIZE)
+        for name in model.load_weights(weights):
+            owners[name].append(rank)
+
+    for rank, (start, end) in enumerate(zip(pp.PROFILED_BOUNDARIES, pp.PROFILED_BOUNDARIES[1:])):
+        for i in range(start, end):
+            assert owners[f"layers.{i}.mlp.weight"] == [rank + int(i in pp.SPLIT_FFN_LAYERS)]
+            expected = [rank]
+            if minimum == pp.PROFILED_CHUNK_SIZE:
+                if i in pp.REPLICATED_LEFT:
+                    expected.insert(0, rank - 1)
+                if i == pp.REPLICATED_RIGHT:
+                    expected.append(rank + 1)
+            assert owners[f"layers.{i}.self_attn.weight"] == expected

@@ -86,6 +86,7 @@ from vllm_ascend.models.glm5next.pp_prefill import (
     REPLICATED_LEFT,
     REPLICATED_RIGHT,
     SPLIT_FFN_LAYERS,
+    can_replicate_attention,
     current_placement,
     has_profiled_boundaries,
     supports_glm_pipeline,
@@ -633,6 +634,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
     supports_aux_hidden_states_over_pp = True
     complete_mhc_on_sender = False
     split_boundaries = False
+    replicate_attention = False
     first_ffn_idx: int | None = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -643,6 +645,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         self.config = config
         self.complete_mhc_on_sender = supports_glm_pipeline(vllm_config)
         self.split_boundaries = self.complete_mhc_on_sender and has_profiled_boundaries(vllm_config)
+        self.replicate_attention = self.complete_mhc_on_sender and can_replicate_attention(vllm_config)
 
         self.vocab_size = config.vocab_size
         self.device = current_platform.device_type
@@ -707,10 +710,10 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 config=config,
                 layer_idx=i,
                 prefix=f"{prefix}.layers.{i}",
-                ffn_only=(i != REPLICATED_RIGHT),
+                ffn_only=not (self.replicate_attention and i == REPLICATED_RIGHT),
                 topk_indices_buffer=topk_indices_buffer,
             )
-        if self.split_boundaries and self.end_layer in REPLICATED_LEFT:
+        if self.replicate_attention and self.end_layer in REPLICATED_LEFT:
             self.layers[self.end_layer] = Glm5NextDecoderLayer(
                 vllm_config=vllm_config,
                 config=config,
@@ -845,11 +848,13 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
         # EagleModelMixin assigns a boundary snapshot to the preceding stage.
         # Complete the deferred mHC state before gathering token shards.
-        placement = current_placement.get() if self.split_boundaries else DEFAULT_PLACEMENT
+        placement = current_placement.get() if self.replicate_attention else DEFAULT_PLACEMENT
         if self.first_ffn_idx is not None:
             assert not self.is_sequence_parallel and not self.aux_hidden_state_layers
             if self.first_ffn_idx == REPLICATED_RIGHT and placement.sfa_on_next:
-                hidden_states, residual, post, comb = self.layers[39](positions, hidden_states, None, None, None)
+                hidden_states, residual, post, comb = self.layers[self.first_ffn_idx](
+                    positions, hidden_states, None, None, None
+                )
             else:
                 hidden_states, residual, post, comb = self.layers[self.first_ffn_idx].first_ffn(hidden_states)
         for layer_idx, layer in enumerate(self._active_layers, start=self.start_layer):
@@ -958,13 +963,15 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 continue
 
             if (
-                self.split_boundaries
+                self.replicate_attention
                 and self.end_layer in REPLICATED_LEFT
                 and name.startswith(f"layers.{self.end_layer}.mlp.")
             ):
                 continue
-            if self.first_ffn_idx not in (None, REPLICATED_RIGHT) and name.startswith(
-                f"layers.{self.first_ffn_idx}.self_attn."
+            if (
+                self.first_ffn_idx is not None
+                and self.layers[self.first_ffn_idx].ffn_only
+                and name.startswith(f"layers.{self.first_ffn_idx}.self_attn.")
             ):
                 continue
             if (

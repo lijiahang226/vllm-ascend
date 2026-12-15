@@ -7,8 +7,7 @@ from typing import NamedTuple
 
 from vllm.distributed.utils import get_pp_indices
 
-# Measured for the 45-layer model with one 16K chunk per microbatch.
-# Other partitions keep each layer intact, including its cache ownership.
+# FFN ownership is fixed at these boundaries, independent of the request mix.
 PROFILED_BOUNDARIES = (0, 6, 11, 17, 23, 28, 34, 40, 45)
 PROFILED_CHUNK_SIZE = 16384
 SPLIT_FFN_LAYERS = (5, 16, 22, 39)
@@ -47,7 +46,8 @@ def has_profiled_boundaries(config) -> bool:
         and hf.num_hidden_layers == PROFILED_BOUNDARIES[-1]
         and hf.hidden_size == 4096
         and not config.cache_config.enable_prefix_caching
-        and scheduler.max_num_batched_tokens == scheduler.pp_microbatch_min_tokens == PROFILED_CHUNK_SIZE
+        and scheduler.max_num_batched_tokens == PROFILED_CHUNK_SIZE
+        and 0 < scheduler.pp_microbatch_min_tokens <= PROFILED_CHUNK_SIZE
         and scheduler.policy == "fcfs"
         and scheduler.max_num_scheduled_tokens in (None, PROFILED_CHUNK_SIZE)
         and not scheduler.long_prefill_token_threshold
@@ -56,6 +56,11 @@ def has_profiled_boundaries(config) -> bool:
             for rank in range(size)
         )
     )
+
+
+def can_replicate_attention(config) -> bool:
+    # A variable budget can mix a partial request with another cache owner.
+    return config.scheduler_config.pp_microbatch_min_tokens == PROFILED_CHUNK_SIZE and has_profiled_boundaries(config)
 
 
 class AttentionPlacement(NamedTuple):
