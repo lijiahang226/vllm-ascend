@@ -60,7 +60,12 @@ def has_profiled_boundaries(config) -> bool:
 
 def can_replicate_attention(config) -> bool:
     # A variable budget can mix a partial request with another cache owner.
-    return config.scheduler_config.pp_microbatch_min_tokens == PROFILED_CHUNK_SIZE and has_profiled_boundaries(config)
+    scheduler = config.scheduler_config
+    return has_profiled_boundaries(config) and (
+        scheduler.pp_microbatch_min_tokens == PROFILED_CHUNK_SIZE
+        or getattr(scheduler, "scheduler_cls", None)
+        == "vllm_ascend.core.aligned_prefill_scheduler.AlignedPrefillScheduler"
+    )
 
 
 class AttentionPlacement(NamedTuple):

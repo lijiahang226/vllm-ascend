@@ -115,10 +115,15 @@ def test_transport_and_placement_are_independent(monkeypatch, pipeline_config):
     assert not pp.supports_glm_pipeline(config)
 
 
-@pytest.mark.parametrize("minimum", [4096, 8192, 16384])
-def test_dynamic_budget_keeps_ffn_splits_but_has_one_attention_owner(monkeypatch, pipeline_config, minimum):
+@pytest.mark.parametrize(
+    ("minimum", "aligned", "replicated"),
+    [(4096, False, False), (8192, False, False), (16384, False, True), (2048, True, True), (4096, True, True)],
+)
+def test_pipeline_weight_ownership(monkeypatch, pipeline_config, minimum, aligned, replicated):
     config = pipeline_config
     config.scheduler_config.pp_microbatch_min_tokens = minimum
+    if aligned:
+        config.scheduler_config.scheduler_cls = "vllm_ascend.core.aligned_prefill_scheduler.AlignedPrefillScheduler"
     text = config.model_config.hf_text_config
     text.vocab_size = 4
     text.index_topk = None
@@ -157,7 +162,7 @@ def test_dynamic_budget_keeps_ffn_splits_but_has_one_attention_owner(monkeypatch
         group.is_first_rank = rank == 0
         group.is_last_rank = rank == group.world_size - 1
         model = glm.Glm5NextModel(vllm_config=config)
-        assert model.replicate_attention == (minimum == pp.PROFILED_CHUNK_SIZE)
+        assert model.replicate_attention == replicated
         for name in model.load_weights(weights):
             owners[name].append(rank)
 
@@ -165,7 +170,7 @@ def test_dynamic_budget_keeps_ffn_splits_but_has_one_attention_owner(monkeypatch
         for i in range(start, end):
             assert owners[f"layers.{i}.mlp.weight"] == [rank + int(i in pp.SPLIT_FFN_LAYERS)]
             expected = [rank]
-            if minimum == pp.PROFILED_CHUNK_SIZE:
+            if replicated:
                 if i in pp.REPLICATED_LEFT:
                     expected.insert(0, rank - 1)
                 if i == pp.REPLICATED_RIGHT:
