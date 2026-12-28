@@ -16,7 +16,7 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.hisparse.c8 import compact_c8_indices
 from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
-from vllm_ascend.models.glm54.quantization import Glm54MXFP8KVProjection
+from vllm_ascend.models.glm54.quantization import Glm54MXFP8KVProjection, configure_indexer_wk
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 
@@ -110,6 +110,7 @@ class Glm54IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
 class Glm54IndexerBackend(AscendSFAIndexerBackend):
     def __init__(self, vllm_indexer, qk_rope_head_dim):
         super().__init__(vllm_indexer, qk_rope_head_dim)
+        configure_indexer_wk(vllm_indexer)
         self.is_rope_neox_style = False
         self.use_torch_npu_lightning_indexer = True
 
